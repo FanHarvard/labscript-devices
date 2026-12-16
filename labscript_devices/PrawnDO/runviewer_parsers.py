@@ -1,144 +1,91 @@
-#####################################################################
-#                                                                   #
-# /labscript_devices/PrawnDO/runviewer_parsers.py                   #
-#                                                                   #
-# Copyright 2023, Philip Starkey, Carter Turnbaugh, Patrick Miller  #
-#                                                                   #
-# This file is part of labscript_devices, in the labscript suite    #
-# (see http://labscriptsuite.org), and is licensed under the        #
-# Simplified BSD License. See the license.txt file in the root of   #
-# the project for the full license.                                 #
-#                                                                   #
-#####################################################################
-import labscript_utils.h5_lock  
+"""PrawnDO runviewer parser, including external trigger and wait timing.
+
+Based on labscript-devices PrawnDO (BSD-2-Clause), Copyright 2023
+Philip Starkey, Carter Turnbaugh, Patrick Miller. See labscript-devices license.txt.
+"""
+import labscript_utils.h5_lock  # noqa: F401
 import h5py
 import numpy as np
+from labscript_utils import properties
 
-import labscript_utils.properties as properties
 
 def _parse_do_bit_index(connection):
-    """Parse a PrawnDO digital output index from various connection formats.
+    token = str(connection).strip().lower().split()[-1]
+    if token.startswith("do"):
+        token = token[2:]
+    base = 16 if token.startswith("0x") or any(c in "abcdef" for c in token) else 10
+    index = int(token, base)
+    if not 0 <= index < 16:
+        raise ValueError(f"PrawnDO channel outside 0..15: {connection}")
+    return index
 
-    Accepts:
-      - 'do1', 'do10'          (BLACS-style, decimal)
-      - '1', '10'              (decimal)
-      - '0xA', '0x0f'           (hex with 0x prefix)
-      - 'a', 'f', '0a', '0f'    (hex without 0x, if letters are present)
-    Returns:
-      - int index in [0, 15]
+
+def decode_program(program, resolution, trigger_delay, wait_delay, clock=None):
+    """Return times and output words; retain final hold, discard stop sentinel.
+
+    With a parent clock each WAIT resumes on the next rising edge. For a
+    standalone master, waits use the nominal minimum delay, as in PrawnBlaster
+    runviewer; this is not a measurement of real wall-clock wait duration.
     """
-    if not isinstance(connection, str):
-        return int(connection)
-
-    c = connection.strip().lower()
-
-    # BLACS-style: 'doN' is decimal
-    if c.startswith("do"):
-        rest = c[2:].strip()
-        if rest.isdigit():
-            return int(rest, 10)
-        # If someone ever uses 'do0xA'
-        if rest.startswith("0x"):
-            return int(rest, 16)
-        # Fall back to hex if letters exist
-        if any(ch in "abcdef" for ch in rest):
-            return int(rest, 16)
-
-    # Non-'do' formats:
-    if c.startswith("0x"):
-        return int(c, 16)
-
-    # If hex letters exist, treat as hex; otherwise treat as decimal
-    if any(ch in "abcdef" for ch in c):
-        return int(c, 16)
-
-    return int(c, 10)
-
-
-
-class PrawnDOParser(object):
-    def __init__(self, path, device):
-        self.path = path
-        self.name = device.name
-        self.device = device
-
-
-    def get_traces(self, add_trace, clock = None):
-
-
-        if clock is not None:
-            times, clock_value = clock[0], clock[1]
-            clock_indices = np.where((clock_value[1:] - clock_value[:-1]) == 1)[0] + 1
-            # If initial clock value is 1, then this counts as a rising edge
-            # (clock should be 0 before experiment) but this is not picked up
-            # by the above code. So we insert it!
-            if clock_value[0] == 1:
-                clock_indices = np.insert(clock_indices, 0, 0)
-            clock_ticks = times[clock_indices]
-
-        # Getting pulse_program from the shot file
-        with h5py.File(self.path, "r") as f:
-            device_props = properties.get(f, self.name, 'device_properties')
-            self.clock_resolution = device_props['clock_resolution']
-            self.trigger_delay = device_props['trigger_delay']
-            self.wait_delay = device_props['wait_delay']
-
-            group = f['devices/' + self.name]
-
-            pulse_program = group['pulse_program'][()]
-
-        # remove final element from program (2nd part of stop instruction)
-        pulse_program = np.delete(pulse_program, -1)
-        time_deltas_table = pulse_program['reps']*self.clock_resolution
-        # re-add trigger delay
-        trigger_index = 0
-        t = 0 if clock is None else clock_ticks[trigger_index] + self.trigger_delay
-        time_deltas_table[0] += t
-        # re-add wait delays (ignoring final one, which is from the 1st part of stop command)
-        wait_idxs = np.nonzero(pulse_program['reps']==0)[0][:-1]
-        for wait_idx in wait_idxs:
-            if clock is not None:
-                t = self.trigger_delay
+    if len(program) < 2 or np.any(program["reps"][-2:] != 0):
+        raise ValueError("PrawnDO program lacks its two-row stop sequence")
+    rows = program[:-1]
+    ticks = None
+    if clock is not None:
+        times, states = np.asarray(clock[0]), np.asarray(clock[1])
+        rising = np.flatnonzero((states != 0) & np.r_[True, states[:-1] == 0])
+        ticks = times[rising]
+        if not len(ticks):
+            raise ValueError("PrawnDO parent clock has no rising edge")
+    t = 0.0 if ticks is None else float(ticks[0]) + trigger_delay
+    trigger_index = 1
+    times = []
+    for i, row in enumerate(rows):
+        times.append(t)
+        reps = int(row["reps"])
+        if reps:
+            t += reps * resolution
+        elif i < len(rows) - 1:
+            if ticks is None:
+                t += wait_delay
             else:
-                t = self.wait_delay
-            time_deltas_table[wait_idx] += t
-        # insert t=0 for cumsum, remove final value (from stop instruction)
-        times_table = np.cumsum(np.insert(time_deltas_table,0,0.0))[:-1]
-
-        
-        # convert bit sets back to individual bits for each output
-        do_bitfield = np.fliplr( # reverse bit order for indexing by label
-            np.unpackbits(
-                pulse_program['bit_sets'].reshape(pulse_program.shape + (1,) # reshape so unpackbits does each number separate
-                                 ).byteswap().view(np.uint8), # switch endianness, view at uint8 for unpackbits
-                                 axis=1) # unpack along time axis
-        )
-
-        digital_outs = {}
-
-        # work down the tree of parent devices to the digital outputs
-        for pseudoclock_name, pseudoclock in self.device.child_list.items():
-            for clock_line_name, clock_line in pseudoclock.child_list.items():
-                for internal_device_name, internal_device in clock_line.child_list.items():
-                    for channel_name, channel in internal_device.child_list.items():
-                        chan = channel.parent_port.split(' ')[-1]
-                        bit_index = _parse_do_bit_index(chan)
-                        output_trace = (times_table, do_bitfield[:, bit_index])
-
-                        digital_outs[channel_name] = output_trace
-                        add_trace(channel_name, output_trace,
-                                  self.name, channel.parent_port)
-            
-        return digital_outs
+                if trigger_index >= len(ticks):
+                    raise ValueError("PrawnDO WAIT has no matching parent trigger")
+                resume = float(ticks[trigger_index]) + trigger_delay
+                if resume < t - resolution / 2:
+                    raise ValueError("PrawnDO parent retriggers before WAIT")
+                t = max(t, resume)
+                trigger_index += 1
+    return np.asarray(times), rows["bit_sets"]
 
 
-class _PrawnDOIntermediateParser(object):
-
+class PrawnDOParser:
     def __init__(self, path, device):
-        self.path = path
-        self.name = device.name
+        self.path, self.name, self.device = path, device.name, device
+
+    def get_traces(self, add_trace, clock=None):
+        with h5py.File(self.path, "r") as f:
+            path = f"devices/{self.name}/pulse_program"
+            if path not in f:
+                return {}
+            props = properties.get(f, self.name, "device_properties")
+            times, words = decode_program(f[path][:], props["clock_resolution"],
+                                         props["trigger_delay"], props["wait_delay"], clock)
+        traces = {}
+        for pseudoclock in self.device.child_list.values():
+            for line in pseudoclock.child_list.values():
+                for pod in line.child_list.values():
+                    for channel in pod.child_list.values():
+                        bit = _parse_do_bit_index(channel.parent_port)
+                        trace = (times, ((words >> bit) & 1).astype(np.uint8))
+                        traces[channel.name] = trace
+                        add_trace(channel.name, trace, self.name, channel.parent_port)
+        return traces
+
+
+class _PrawnDOIntermediateParser:
+    def __init__(self, path, device):
         self.device = device
 
-    def get_traces(self, add_trace, clock = None):
-
-        return {list(self.device.child_list.keys())[0]: clock}
+    def get_traces(self, add_trace, clock=None):
+        return {name: clock for name in self.device.child_list}

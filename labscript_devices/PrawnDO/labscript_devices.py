@@ -257,6 +257,7 @@ class PrawnDO(PseudoclockDevice):
 
     def generate_code(self, hdf5_file):
         PseudoclockDevice.generate_code(self, hdf5_file)
+        self.set_property("stop_time", self.stop_time, location="device_properties")
 
         bits = [0] * 16 # Start with a list of 16 zeros
         # Isolating the Pod child device in order to access the output change 
