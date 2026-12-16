@@ -17,55 +17,72 @@ from labscript_devices.common.runviewer import rising_edge_times
 
 import labscript_utils.properties as properties
 
+
+def decode_program(program, resolution, trigger_delay, wait_delay, clock_ticks=None):
+    """Return the start time and output word of each row of a pulse program.
+
+    The program ends with the two-row stop sequence of generate_code: the final
+    output word held with reps 0, then the stop row, whose word is ignored. The
+    stop row is discarded, the final hold is kept. Every other row with reps 0 is a
+    WAIT, inserted by generate_code before the row at which execution resumes.
+
+    With a parent clock, the program starts trigger_delay after its first rising
+    edge, and each WAIT resumes trigger_delay after the next rising edge. Without
+    one (a master PrawnDO), each WAIT lasts the nominal wait_delay, as in the
+    PrawnBlaster runviewer parser; this is not the real duration of the wait.
+    """
+    if len(program) < 2 or np.any(program['reps'][-2:] != 0):
+        raise ValueError("PrawnDO program lacks its two-row stop sequence")
+    rows = program[:-1]
+    if clock_ticks is not None and not len(clock_ticks):
+        raise ValueError("PrawnDO parent clock has no rising edge")
+    t = 0.0 if clock_ticks is None else float(clock_ticks[0]) + trigger_delay
+    trigger_index = 1
+    times = []
+    for i, row in enumerate(rows):
+        times.append(t)
+        reps = int(row['reps'])
+        if reps:
+            t += reps * resolution
+        elif i < len(rows) - 1:
+            if clock_ticks is None:
+                t += wait_delay
+            else:
+                if trigger_index >= len(clock_ticks):
+                    raise ValueError("PrawnDO WAIT has no matching parent trigger")
+                resume = float(clock_ticks[trigger_index]) + trigger_delay
+                if resume < t - resolution / 2:
+                    raise ValueError("PrawnDO parent retriggers before WAIT")
+                t = max(t, resume)
+                trigger_index += 1
+    return np.asarray(times), rows['bit_sets']
+
+
 class PrawnDOParser(object):
     def __init__(self, path, device):
         self.path = path
         self.name = device.name
         self.device = device
 
-
     def get_traces(self, add_trace, clock = None):
 
-
-        if clock is not None:
-            clock_ticks = rising_edge_times(clock)
+        clock_ticks = None if clock is None else rising_edge_times(clock)
 
         # Getting pulse_program from the shot file
         with h5py.File(self.path, "r") as f:
-            device_props = properties.get(f, self.name, 'device_properties')
-            self.clock_resolution = device_props['clock_resolution']
-            self.trigger_delay = device_props['trigger_delay']
-            self.wait_delay = device_props['wait_delay']
-
             group = f['devices/' + self.name]
-
+            if 'pulse_program' not in group:
+                # generate_code writes no program for a shot without instructions
+                return {}
+            device_props = properties.get(f, self.name, 'device_properties')
             pulse_program = group['pulse_program'][()]
 
-        # remove final element from program (2nd part of stop instruction)
-        pulse_program = np.delete(pulse_program, -1)
-        time_deltas_table = pulse_program['reps']*self.clock_resolution
-        # re-add trigger delay
-        trigger_index = 0
-        t = 0 if clock is None else clock_ticks[trigger_index] + self.trigger_delay
-        time_deltas_table[0] += t
-        # re-add wait delays (ignoring final one, which is from the 1st part of stop command)
-        wait_idxs = np.nonzero(pulse_program['reps']==0)[0][:-1]
-        for wait_idx in wait_idxs:
-            if clock is not None:
-                t = self.trigger_delay
-            else:
-                t = self.wait_delay
-            time_deltas_table[wait_idx] += t
-        # insert t=0 for cumsum, remove final value (from stop instruction)
-        times_table = np.cumsum(np.insert(time_deltas_table,0,0.0))[:-1]
-
-        
-        # convert bit sets back to individual bits for each output
-        do_bitfield = np.fliplr( # reverse bit order for indexing by label
-            np.unpackbits(
-                pulse_program['bit_sets'].reshape(pulse_program.shape + (1,) # reshape so unpackbits does each number separate
-                                 ).byteswap().view(np.uint8), # switch endianness, view at uint8 for unpackbits
-                                 axis=1) # unpack along time axis
+        times_table, bit_sets = decode_program(
+            pulse_program,
+            device_props['clock_resolution'],
+            device_props['trigger_delay'],
+            device_props['wait_delay'],
+            clock_ticks,
         )
 
         digital_outs = {}
@@ -76,7 +93,9 @@ class PrawnDOParser(object):
                 for internal_device_name, internal_device in clock_line.child_list.items():
                     for channel_name, channel in internal_device.child_list.items():
                         chan = int(channel.parent_port.split('do')[-1])
-                        output_trace = (times_table, do_bitfield[:, chan])
+                        output_trace = (
+                            times_table, ((bit_sets >> chan) & 1).astype(np.uint8)
+                        )
                         digital_outs[channel_name] = output_trace
                         add_trace(channel_name, output_trace,
                                   self.name, channel.parent_port)
