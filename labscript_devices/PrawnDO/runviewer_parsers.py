@@ -27,7 +27,8 @@ def decode_program(program, resolution, trigger_delay, wait_delay, clock_ticks=N
     WAIT, inserted by generate_code before the row at which execution resumes.
 
     With a parent clock, the program starts trigger_delay after its first rising
-    edge, and each WAIT resumes trigger_delay after the next rising edge. Without
+    edge, and each WAIT resumes trigger_delay after the first rising edge that
+    arrives once the WAIT row is reached; earlier edges are ignored. Without
     one (a master PrawnDO), each WAIT lasts the nominal wait_delay, as in the
     PrawnBlaster runviewer parser; this is not the real duration of the wait.
     """
@@ -48,11 +49,17 @@ def decode_program(program, resolution, trigger_delay, wait_delay, clock_ticks=N
             if clock_ticks is None:
                 t += wait_delay
             else:
+                # The PrawnDO ignores parent edges while it runs. A Trigger on a
+                # PrawnBlaster clockline makes two edges per trigger (its go_high
+                # and go_low ticks), and other devices may tick the same clockline,
+                # so skip every edge that arrives before the WAIT row is reached.
+                while (trigger_index < len(clock_ticks)
+                       and float(clock_ticks[trigger_index]) + trigger_delay
+                       < t - resolution / 2):
+                    trigger_index += 1
                 if trigger_index >= len(clock_ticks):
                     raise ValueError("PrawnDO WAIT has no matching parent trigger")
                 resume = float(clock_ticks[trigger_index]) + trigger_delay
-                if resume < t - resolution / 2:
-                    raise ValueError("PrawnDO parent retriggers before WAIT")
                 t = max(t, resume)
                 trigger_index += 1
     return np.asarray(times), rows['bit_sets']
