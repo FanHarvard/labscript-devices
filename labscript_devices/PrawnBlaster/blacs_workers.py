@@ -559,7 +559,7 @@ class PrawnBlasterWorker(Worker):
         """
         run_status, _ = self.read_status()
         if run_status in (1, 2):
-            self.logger.info(f"sending abort (run-status {run_status})")
+            self.logger.info("sending abort (run-status %d)", run_status)
             resp = self.send_command("abort")
             run_status, _ = self.read_status()
             # The program may have ended between the status check and the abort
