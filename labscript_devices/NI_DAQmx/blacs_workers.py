@@ -1192,9 +1192,11 @@ class NI_DAQmxCounterWorker(Worker):
             return int(samples_per_channel_read.value)
         except SamplesNotYetAvailableError:
             return 0 
-        except DAQmxError as e:
-            msg = str(e)
-            if "-200284" in msg: # Timeout error
+        except DAQError as e:
+            # PyDAQmx names its base error DAQError (DAQmxError does not exist,
+            # so this clause used to hide the real error behind a NameError).
+            # -200284, samples not yet available, is caught above already.
+            if e.error == -200284:
                 return 0
             raise
 
